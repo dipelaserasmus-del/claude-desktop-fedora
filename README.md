@@ -74,7 +74,7 @@ Anthropic publishes an official Linux build of Claude Desktop, but only as a `.d
 
 `build-official.sh`:
 
-1. Fetches the `InRelease` index of Anthropic's apt repository and checks its signature against Anthropic's release key. The script pins the key by fingerprint, `31DD DE24 DDFA B679 F42D 7BD2 BAA9 29FF 1A7E CACE`, the one in the Claude Code setup docs. It refuses an index past its `Valid-Until` date, so an old index can't be replayed once it expires (as long as the system clock is right)
+1. Fetches the signed index of Anthropic's apt repository (`InRelease`, or `Release` with its detached `Release.gpg` when there's no `InRelease`) and checks its signature against Anthropic's release key. The script pins the key by fingerprint, `31DD DE24 DDFA B679 F42D 7BD2 BAA9 29FF 1A7E CACE`, the one in the Claude Code setup docs. It refuses an index past its `Valid-Until` date, so an old index can't be replayed once it expires (as long as the system clock is right)
 2. Checks the `Packages` index against the SHA256 in the signed index and picks the newest `claude-desktop` entry
 3. Downloads that `.deb`, about 175 MB, and checks it against the SHA256 in the signed index
 4. Unpacks it and checks that the control file's version matches the signed index
@@ -105,6 +105,10 @@ Two Debian-specific `postinst` behaviours are intentionally dropped:
                Earlier claude-desktop-*.x86_64.rpm builds there are removed.
 --release N    RPM release field (default: 1).
 --keep         Keep the build tree for inspection.
+--cache-dir DIR
+               Where the .deb is downloaded and kept, so an interrupted download
+               resumes on the next run (default: ~/.cache/claude-desktop-fedora,
+               or /var/cache/claude-desktop-builder as root).
 --print-latest Verify the signed index, print "VERSION SHA256 FILENAME" for the
                newest build, and exit without downloading it.
 ```
@@ -119,6 +123,16 @@ sudo dnf install build/official/claude-desktop-*.rpm
 ```
 
 The spec carries `Obsoletes: claude-desktop < %{version}-%{release}`, so a newer build cleanly replaces any earlier locally-built package, including ones from the legacy script.
+
+### Slow or unstable connections
+
+The download (about 180 MB) resumes instead of starting over:
+
+- If the connection drops, or stays below 1 KB/s for two minutes, the script waits and picks up where it stopped, up to 30 times in a row.
+- If you stop the script (Ctrl+C), lose power, or it gives up, run it again. It resumes from the partial download in `~/.cache/claude-desktop-fedora` (`/var/cache/claude-desktop-builder` for the daily updater).
+- A finished download stays in the cache. If the build fails after downloading, the next run builds from that copy without downloading again.
+
+Every download, resumed or not, is checked against the SHA256 in Anthropic's signed index before it's used. If a resumed file doesn't match, it's deleted and downloaded once more from the start. Downloads of older versions are removed from the cache automatically.
 
 ## Fedora 45 notes
 
@@ -178,11 +192,12 @@ Claude Code's terminal needs `node-pty`'s `prebuilds/linux-x64/pty.node`. Window
 ### `⚠ titleBarStyle pattern not found` during `build-fedora.sh`
 The legacy script's titlebar `sed` no longer matches current releases. It's harmless but it's also a sign you're on the wrong path. The official build already draws a correct native frame. Use `build-official.sh`.
 
-### `InRelease is not signed by Anthropic's release key` / `signature check failed`
+### `InRelease is not signed by Anthropic's release key` / `Release.gpg is not signed by Anthropic's release key` / `signature check failed`
 The apt index didn't verify against the pinned key, or it was signed with an expired or revoked key. Don't work around this with `--deb`. Check https://code.claude.com/docs/en/desktop-linux and the key at https://downloads.claude.ai/claude-desktop/key.asc for a key change, and open an issue.
 
 ### The daily update stopped working
 Run `journalctl -u claude-desktop-update.service` to see the last error. Every check fails closed: nothing is installed and the old version keeps working until the next run succeeds.
+If the error says `download failed after 30 attempts`, the connection was too unstable this time. The next run (or `sudo claude-desktop-update`) resumes the download where it stopped.
 If the error says `cannot package these upstream files`, include the listed paths when you [open an issue](https://github.com/dewzor/claude-desktop-fedora/issues).
 
 ### `the signed index expired`

@@ -16,6 +16,7 @@ BUILDER="/usr/libexec/claude-desktop-builder/build-official.sh"
 STATE_DIR="/var/lib/claude-desktop-builder"
 STATE_FILE="$STATE_DIR/last-build"
 OUT_DIR="$STATE_DIR/out"
+CACHE_DIR="/var/cache/claude-desktop-builder"
 SCRATCH_DIR="/var/tmp"
 
 CHECK_ONLY=0
@@ -134,7 +135,11 @@ trap cleanup EXIT
 log "building (this downloads around 165 MB and takes a few minutes)"
 # Build exactly the entry checked above; if the index moved meanwhile the
 # builder stops and the next run picks up the new one.
-"$BUILDER" --outdir "$OUT_DIR" --expect-sha256 "$upstream_sha256" || die "build-official.sh failed"
+# The .deb is downloaded into CACHE_DIR, so a download cut short by a
+# dropped connection, a reboot or the service timeout resumes on the next
+# run instead of starting over.
+"$BUILDER" --outdir "$OUT_DIR" --cache-dir "$CACHE_DIR" --expect-sha256 "$upstream_sha256" \
+    || die "build-official.sh failed"
 
 rpm_file="$(find "$OUT_DIR" -maxdepth 1 -type f -name 'claude-desktop-*.rpm' -print -quit)"
 [ -n "$rpm_file" ] || die "the build reported success but produced no RPM"

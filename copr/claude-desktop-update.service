@@ -8,7 +8,9 @@ Wants=network-online.target
 Type=oneshot
 ExecStart=/usr/bin/claude-desktop-update
 Environment=TMPDIR=/var/tmp
-TimeoutStartSec=3600
+# A slow connection can need hours for the ~180 MB download. If this runs
+# out anyway, the next run resumes the download where it stopped.
+TimeoutStartSec=4h
 # Runs in the background while you work: lowest CPU and I/O priority.
 Nice=19
 CPUSchedulingPolicy=batch

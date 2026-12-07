@@ -25,6 +25,12 @@ goes through dnf with
 turned off for that one transaction. Packages dnf pulls in from repositories
 are still checked.
 .PP
+The .deb is downloaded into
+.IR /var/cache/claude\-desktop\-builder ,
+so a download cut short by a dropped connection, a reboot or the service
+timeout resumes on the next run. It is checked against the SHA256 in the
+signed index before it is used.
+.PP
 The command must run as root. It is normally driven by
 .BR claude\-desktop\-update.timer ,
 which fires once a day.

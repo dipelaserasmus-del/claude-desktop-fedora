@@ -53,6 +53,7 @@ install -Dpm 0644 copr/claude-desktop-update.timer \
 install -Dpm 0644 copr/claude-desktop-update.1 \
     %{buildroot}%{_mandir}/man1/claude-desktop-update.1
 install -dm 0755 %{buildroot}%{_sharedstatedir}/%{name}
+install -dm 0755 %{buildroot}%{_localstatedir}/cache/%{name}
 
 %check
 # The package ships two shell scripts. Parse them; there is nothing to run.
@@ -82,6 +83,7 @@ fi
 %{_unitdir}/claude-desktop-update.timer
 %{_mandir}/man1/claude-desktop-update.1*
 %dir %{_sharedstatedir}/%{name}
+%dir %{_localstatedir}/cache/%{name}
 
 %changelog
 * Mon Dec 07 2026 Sakis Ag <th_agorastos@hotmail.com> - 1.0.6-1

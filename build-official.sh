@@ -79,6 +79,16 @@ KEEP=0
 RELEASE="1"
 PRINT_LATEST=0
 EXPECT_SHA256=""
+# Downloads go here rather than into the temporary build tree, so an
+# interrupted download resumes on the next run instead of starting over.
+if [ "$(id -u)" -eq 0 ]; then
+    CACHE_DIR="/var/cache/claude-desktop-builder"
+else
+    CACHE_DIR="${XDG_CACHE_HOME:-$HOME/.cache}/claude-desktop-fedora"
+fi
+# A download attempt that stays below 1 KB/s for 2 minutes is dropped and
+# resumed. The whole download gives up after this many attempts in a row.
+DL_ATTEMPTS=30
 
 die()  { printf '\033[31merror:\033[0m %s\n' "$*" >&2; exit 1; }
 info() { printf '\033[36m==>\033[0m %s\n' "$*"; }
@@ -93,6 +103,11 @@ Usage: $0 [options]
                  Earlier claude-desktop-*.x86_64.rpm builds there are removed.
   --release N    RPM release field (default: 1).
   --keep         Keep the build tree for inspection.
+  --cache-dir DIR
+                 Where the .deb is downloaded and kept, so an interrupted
+                 download resumes on the next run (default:
+                 ~/.cache/claude-desktop-fedora, or
+                 /var/cache/claude-desktop-builder as root).
   --print-latest Verify the signed index, print "VERSION SHA256 FILENAME" for
                  the newest build, and exit without downloading it.
   --expect-sha256 SHA
@@ -112,6 +127,7 @@ while [ $# -gt 0 ]; do
         --outdir)  OUTDIR="${2:?--outdir needs a path}"; shift 2 ;;
         --release) RELEASE="${2:?--release needs a value}"; shift 2 ;;
         --keep)    KEEP=1; shift ;;
+        --cache-dir) CACHE_DIR="${2:?--cache-dir needs a path}"; shift 2 ;;
         --print-latest) PRINT_LATEST=1; shift ;;
         --expect-sha256) EXPECT_SHA256="${2:?--expect-sha256 needs a value}"; shift 2 ;;
         -h|--help) usage; exit 0 ;;
@@ -147,9 +163,9 @@ WORK="$(mktemp -d -t claude-desktop-rpm.XXXXXXXX)"
 
 sha256_of() { sha256sum -- "$1" | cut -d' ' -f1; }
 
-# Walk the apt chain of trust: pinned key -> InRelease signature (and its
-# Valid-Until, so an old index cannot be replayed) -> Packages checksum ->
-# newest claude-desktop entry. Sets LATEST_VERSION, LATEST_SHA256,
+# Walk the apt chain of trust: pinned key -> InRelease or Release.gpg
+# signature (and its Valid-Until, so an old index cannot be replayed) ->
+# Packages checksum -> newest claude-desktop entry. Sets LATEST_VERSION, LATEST_SHA256,
 # LATEST_FILENAME and LATEST_SIZE. Prints nothing on success.
 resolve_latest() {
     local gnupg="$WORK/gnupg" status valid_until index want entry
@@ -157,13 +173,28 @@ resolve_latest() {
     anthropic_key | gpg --homedir "$gnupg" --batch --quiet --import 2>/dev/null \
         || die "could not import Anthropic's release key"
 
-    curl -fsS --max-time 60 -o "$WORK/InRelease" "$APT_BASE/dists/stable/InRelease" \
-        || die "could not fetch $APT_BASE/dists/stable/InRelease"
-    # --decrypt on a clearsigned file writes out only the signed text, so
-    # nothing below reads bytes the signature does not cover.
-    status="$(gpg --homedir "$gnupg" --batch --status-fd 1 \
-                  --output "$WORK/Release" --decrypt "$WORK/InRelease" 2>/dev/null)" \
-        || die "InRelease signature check failed"
+    # Anthropic has published the index both ways: clearsigned as InRelease,
+    # and as Release with a detached Release.gpg. On 2026-12-04 InRelease
+    # disappeared (404) while Release + Release.gpg stayed, signed by the same
+    # key. apt falls back the same way. Either way, $WORK/Release ends up
+    # holding only bytes the signature covers.
+    local how
+    if curl -fsS --max-time 60 -o "$WORK/InRelease" "$APT_BASE/dists/stable/InRelease" 2>/dev/null; then
+        how=InRelease
+        # --decrypt on a clearsigned file writes out only the signed text.
+        status="$(gpg --homedir "$gnupg" --batch --status-fd 1 \
+                      --output "$WORK/Release" --decrypt "$WORK/InRelease" 2>/dev/null)" \
+            || die "InRelease signature check failed"
+    else
+        how=Release.gpg
+        curl -fsS --max-time 60 -o "$WORK/Release" "$APT_BASE/dists/stable/Release" \
+            || die "could not fetch $APT_BASE/dists/stable/InRelease or $APT_BASE/dists/stable/Release"
+        curl -fsS --max-time 60 -o "$WORK/Release.gpg" "$APT_BASE/dists/stable/Release.gpg" \
+            || die "could not fetch $APT_BASE/dists/stable/Release.gpg"
+        status="$(gpg --homedir "$gnupg" --batch --status-fd 1 \
+                      --verify "$WORK/Release.gpg" "$WORK/Release" 2>/dev/null)" \
+            || die "Release.gpg signature check failed"
+    fi
     # gpg exits 0 for a mathematically valid signature even when the key has
     # expired or been revoked, so read the status lines. Any bad, expired,
     # revoked or unverifiable signature fails the check. One signature (one
@@ -182,8 +213,8 @@ resolve_latest() {
         }' || verdict=$?
     case "$verdict" in
         0) ;;
-        2) die "InRelease carries a bad, expired or revoked signature; refusing it" ;;
-        *) die "InRelease is not signed by Anthropic's release key $KEY_FPR" ;;
+        2) die "$how carries a bad, expired or revoked signature; refusing it" ;;
+        *) die "$how is not signed by Anthropic's release key $KEY_FPR" ;;
     esac
 
     valid_until="$(sed -n 's/^Valid-Until: //p' "$WORK/Release")"
@@ -249,6 +280,86 @@ fi
 
 # ---------------------------------------------------------------- fetch ------
 EXPECT_VERSION=""
+# Download the .deb named by the signed index into $CACHE_DIR, resuming
+# whatever an earlier run left there, then link it into the build tree as
+# $WORK/claude.deb. The cache file is named by its SHA256 from the signed
+# index, so a partial download can only ever be resumed into the same file,
+# and the finished file is checked against that SHA256 before it is used.
+download_deb() {
+    local want_size="$((10#${LATEST_SIZE:-0}))" url="$APT_BASE/$LATEST_FILENAME"
+    local done_file part have attempt rc restarted=0
+    mkdir -p -m 0755 "$CACHE_DIR" || die "could not create the download cache $CACHE_DIR"
+    done_file="$CACHE_DIR/$LATEST_SHA256.deb"
+    part="$done_file.part"
+
+    # Two runs at once (the daily timer and a manual build, say) must not
+    # write the same partial file.
+    if command -v flock >/dev/null; then
+        exec 9>"$CACHE_DIR/.lock" || die "could not open $CACHE_DIR/.lock"
+        flock -n 9 || die "another build is downloading into $CACHE_DIR; try again when it finishes"
+    fi
+
+    # Drop downloads of other builds; only the current one is worth keeping.
+    # Only files named <sha256>.deb[.part] are this script's, so --cache-dir
+    # pointed at a folder with other .deb files leaves those alone.
+    find "$CACHE_DIR" -maxdepth 1 -type f -regextype posix-extended \
+        -regex '.*/[0-9a-f]{64}\.deb(\.part)?' \
+        ! -name "$LATEST_SHA256.deb" ! -name "$LATEST_SHA256.deb.part" -delete 2>/dev/null || true
+
+    if [ -f "$done_file" ] && [ "$(sha256_of "$done_file")" = "$LATEST_SHA256" ]; then
+        info "using the already-downloaded $(basename "$LATEST_FILENAME")"
+    else
+        rm -f -- "$done_file"
+        while :; do
+            have="$(stat -c %s -- "$part" 2>/dev/null || echo 0)"
+            if [ "$want_size" -gt 0 ] && [ "$have" -gt "$want_size" ]; then
+                rm -f -- "$part"; have=0
+            fi
+            if [ "$have" -gt 0 ]; then
+                info "resuming download at $((have / 1048576)) of $((want_size / 1048576)) MB..."
+            else
+                info "downloading (~$((want_size / 1048576)) MB)..."
+            fi
+            attempt=1
+            while :; do
+                have="$(stat -c %s -- "$part" 2>/dev/null || echo 0)"
+                # Already complete: asking for the rest would get a 416.
+                [ "$want_size" -gt 0 ] && [ "$have" -eq "$want_size" ] && break
+                rc=0
+                curl -fSL --globoff --progress-bar -C - \
+                     --connect-timeout 30 --speed-limit 1024 --speed-time 120 \
+                     -o "$part" "$url" || rc=$?
+                [ "$rc" -eq 0 ] && break
+                if [ "$rc" -eq 33 ]; then
+                    # The server refused a byte range: start this file over.
+                    warn "the server cannot resume this download; starting it over"
+                    rm -f -- "$part"
+                fi
+                have="$(stat -c %s -- "$part" 2>/dev/null || echo 0)"
+                [ "$attempt" -lt "$DL_ATTEMPTS" ] \
+                    || die "download failed after $DL_ATTEMPTS attempts (curl exit $rc); run the script again to resume from $((have / 1048576)) MB"
+                warn "download interrupted at $((have / 1048576)) of $((want_size / 1048576)) MB (curl exit $rc); retrying in $(( attempt < 6 ? attempt * 10 : 60 ))s ($attempt/$DL_ATTEMPTS)"
+                sleep $(( attempt < 6 ? attempt * 10 : 60 ))
+                attempt=$((attempt + 1))
+            done
+            if [ "$(sha256_of "$part")" = "$LATEST_SHA256" ]; then
+                mv -f -- "$part" "$done_file"
+                break
+            fi
+            # A partial file from a broken transfer can resume into garbage.
+            # Throw it away and download once more from the start.
+            rm -f -- "$part"
+            [ "$restarted" -eq 0 ] \
+                || die "the downloaded .deb does not match the SHA256 in the signed index"
+            warn "the resumed download does not match the signed SHA256; downloading it again from the start"
+            restarted=1
+        done
+    fi
+    ln -f -- "$done_file" "$WORK/claude.deb" 2>/dev/null \
+        || cp -- "$done_file" "$WORK/claude.deb" \
+        || die "could not copy the download into the build tree"
+}
+
 if [ -n "$DEB" ]; then
     [ -f "$DEB" ] || die "no such file: $DEB"
     [ -z "$EXPECT_SHA256" ] || die "--expect-sha256 cannot be combined with --deb"
@@ -261,11 +372,7 @@ else
         die "the signed index changed since it was checked (expected $EXPECT_SHA256, now $LATEST_SHA256); run again"
     fi
     info "found: claude-desktop $LATEST_VERSION (signature and index checksum verified)"
-    info "downloading (~$(( 10#${LATEST_SIZE:-0} / 1048576 )) MB)..."
-    curl -fSL --globoff --progress-bar --max-time 900 -o "$WORK/claude.deb" "$APT_BASE/$LATEST_FILENAME" \
-        || die "download failed"
-    [ "$(sha256_of "$WORK/claude.deb")" = "$LATEST_SHA256" ] \
-        || die "the downloaded .deb does not match the SHA256 in the signed index"
+    download_deb
     info "download matches the signed SHA256"
     EXPECT_VERSION="$LATEST_VERSION"
 fi
