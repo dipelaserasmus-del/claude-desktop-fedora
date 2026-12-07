@@ -1,9 +1,11 @@
 # Changelog
 
-## v9.4 (2026-11-18)
+## v9.6 (2026-12-07, fork)
 
-**Fedora 45.**
+**Updates work again, downloads resume, and the Fedora 45 changes from this fork.**
 
+- Since 2026-12-04, Anthropic's apt repository has no `InRelease` file (404). It publishes the same index as `Release` with a detached `Release.gpg`, signed by the same key. apt falls back to that pair on its own, but `build-official.sh` and the daily `claude-desktop-update` stopped with `could not fetch .../dists/stable/InRelease`. The script still tries `InRelease` first, then verifies `Release` against `Release.gpg` with the same rules: the signature must come from the pinned key, any bad, expired or revoked signature is refused, and `Valid-Until` is still enforced. Tested against the live files of 2026-12-04; a tampered `Release` is rejected.
+- The `.deb` download resumes. It goes to a cache directory instead of a temporary one, so an interrupted download (a dropped connection, Ctrl+C, a reboot) continues where it stopped on the next run, and a stalled one restarts automatically. The 15-minute download limit, which slow connections could not meet, is gone. See [Slow or unstable connections](#slow-or-unstable-connections).
 - Fedora 45 ships RPM 6.1, which refuses unsigned packages in `rpm` itself. The locally built RPM is unsigned (its trust comes from Anthropic's signed apt index), so the README now says to install with `dnf`, which still accepts local files and only warns. `build-official.sh` prints the same advice after a build, and the README explains how to sign builds with `rpm-setup-autosign` if you want `rpm -i` to work too.
 - `claude-desktop-update` installs with `--setopt=localpkg_gpgcheck=0` for that one transaction, so the daily update keeps working if the admin turned that check on. Unlike `--nogpgcheck`, repository dependencies are still checked.
 - Fedora 45 replaced GNOME Keyring with oo7 as the Secret Service provider. The RPM recommended `gnome-keyring`, which pulled a second, competing provider onto stock Fedora 45. It now recommends `(oo7-daemon or gnome-keyring or kf6-kwallet)`.
@@ -11,7 +13,25 @@
 - Every runtime dependency was checked against the Fedora 45 package set; none were renamed or dropped.
 - `build-official.sh` removes earlier `claude-desktop-*.x86_64.rpm` builds from the output directory. With an old build left there, `sudo dnf install build/official/claude-desktop-*.rpm` matched both and dnf refused the transaction.
 - README retargeted at Fedora 45, with a Fedora 45 notes section and new troubleshooting entries.
-- `claude-desktop-builder` 1.0.4 on COPR.
+- `claude-desktop-builder` 1.0.6.
+
+## v9.5 (2026-11-22)
+
+**New desktop data files no longer break the daily update.**
+
+- The builder packages new files and symlinks under `/usr/share/` and logs a warning naming each one. Debian lintian metadata is still left out.
+- If upstream adds an unknown file outside `/usr/share/`, or a name the builder cannot safely add to the RPM, the build stops before running `rpmbuild`. The error lists the paths to report in an issue. The daily timer leaves the installed version alone when this happens.
+- `claude-desktop-builder` 1.0.5 on COPR.
+
+## v9.4 (2026-11-21)
+
+**Claude Desktop 6.28899.2 builds again, and Fedora 45 is supported.** Build fix by [@sin4ch](https://github.com/sin4ch) in [#12](https://github.com/dewzor/claude-desktop-fedora/pull/12).
+
+- Claude Desktop 6.28899.2 ships a new icon, `/usr/share/pixmaps/claude-desktop.png`, and `rpmbuild` stopped with "Installed (but unpackaged) file(s) found". The daily `claude-desktop-update` timer failed the same way, so installs stayed on 5.11492.5. The RPM now packages the icon when the payload has it; older payloads still build.
+- Fedora 45: the COPR project now builds `claude-desktop-builder` for it, so `dnf` no longer gets a 404 ([#10](https://github.com/dewzor/claude-desktop-fedora/issues/10)). Tested in a clean Fedora 45 container.
+- Fedora 43 with Xfce (X11) tested by [@antoine79](https://github.com/antoine79) in [#9](https://github.com/dewzor/claude-desktop-fedora/pull/9).
+- Troubleshooting: a workaround for Ctrl+Alt+Space not working on KDE Plasma Wayland ([#11](https://github.com/dewzor/claude-desktop-fedora/issues/11)).
+- `claude-desktop-builder` 1.0.4. COPR went straight to 1.0.5 (v9.5), which includes it.
 
 ## v9.3 (2026-10-22)
 
