@@ -1,5 +1,14 @@
 # Changelog
 
+## v9.7 (2026-12-18, fork)
+
+**Updates work again after Anthropic published an `InRelease` with a bad signature.**
+
+- On 2026-12-18, Anthropic's `InRelease` came back, but with a BAD signature from their release key, so `claude-desktop-update` stopped with `InRelease signature check failed`. The `Release` + `Release.gpg` pair, with identical text, verified. apt on Debian and Ubuntu doesn't fall back in this case, so official apt users hit the same error.
+- `build-official.sh` now falls back to `Release` + `Release.gpg` when `InRelease` fails its signature check, not only when it's missing, and prints a warning naming the problem. The fallback must pass the same check on its own: the pinned key, no bad, expired or revoked signatures, and `Valid-Until`. If both fail, the build stops and nothing is installed.
+- Tested with an `InRelease` carrying a bad signature from Anthropic's key, with an HTML page in its place, with `InRelease` missing, and with a bad `InRelease` plus a tampered `Release` (refused).
+- `claude-desktop-builder` 1.0.7.
+
 ## v9.6 (2026-12-07, fork)
 
 **Updates work again, downloads resume, and the Fedora 45 changes from this fork.**

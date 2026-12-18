@@ -1,5 +1,5 @@
 Name:           claude-desktop-builder
-Version:        1.0.6
+Version:        1.0.7
 Release:        1%{?dist}
 Summary:        Builds and updates Claude Desktop for Fedora from the official upstream build
 
@@ -86,6 +86,10 @@ fi
 %dir %{_localstatedir}/cache/%{name}
 
 %changelog
+* Fri Dec 18 2026 Sakis Ag <th_agorastos@hotmail.com> - 1.0.7-1
+- Fall back to Release + Release.gpg when InRelease fails its signature
+  check, not only when it is missing; the fallback must pass the same check
+
 * Mon Dec 07 2026 Sakis Ag <th_agorastos@hotmail.com> - 1.0.6-1
 - Fall back to Release + Release.gpg now that Anthropic's apt repository no
   longer publishes InRelease, so builds and daily updates work again

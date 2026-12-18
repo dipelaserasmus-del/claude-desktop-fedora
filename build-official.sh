@@ -161,6 +161,27 @@ trap cleanup EXIT
 
 WORK="$(mktemp -d -t claude-desktop-rpm.XXXXXXXX)"
 
+# Judge gpg --status-fd output. Prints 0 when one signature (one NEWSIG
+# group) is GOODSIG with a VALIDSIG whose last field, the signing primary
+# key, is the pinned fingerprint and nothing is wrong; 2 when any signature is
+# bad, expired, revoked or unverifiable; 1 otherwise. gpg exits 0 for a
+# mathematically valid signature even when the key has expired or been
+# revoked, so the status lines are what count.
+sig_verdict() {
+    local v=0
+    printf '%s\n' "$1" | awk -v f="$KEY_FPR" '
+        $2 == "NEWSIG" { g++ }
+        $2 ~ /^(BADSIG|ERRSIG|EXPSIG|EXPKEYSIG|REVKEYSIG)$/ { bad = 1 }
+        $2 == "GOODSIG" { good[g] = 1 }
+        $2 == "VALIDSIG" && $NF == f { pinned[g] = 1 }
+        END {
+            if (bad) exit 2
+            for (i in good) if (pinned[i]) exit 0
+            exit 1
+        }' || v=$?
+    echo "$v"
+}
+
 sha256_of() { sha256sum -- "$1" | cut -d' ' -f1; }
 
 # Walk the apt chain of trust: pinned key -> InRelease or Release.gpg
@@ -173,49 +194,46 @@ resolve_latest() {
     anthropic_key | gpg --homedir "$gnupg" --batch --quiet --import 2>/dev/null \
         || die "could not import Anthropic's release key"
 
-    # Anthropic has published the index both ways: clearsigned as InRelease,
-    # and as Release with a detached Release.gpg. On 2026-12-04 InRelease
-    # disappeared (404) while Release + Release.gpg stayed, signed by the same
-    # key. apt falls back the same way. Either way, $WORK/Release ends up
-    # holding only bytes the signature covers.
-    local how
-    if curl -fsS --max-time 60 -o "$WORK/InRelease" "$APT_BASE/dists/stable/InRelease" 2>/dev/null; then
-        how=InRelease
-        # --decrypt on a clearsigned file writes out only the signed text.
-        status="$(gpg --homedir "$gnupg" --batch --status-fd 1 \
-                      --output "$WORK/Release" --decrypt "$WORK/InRelease" 2>/dev/null)" \
-            || die "InRelease signature check failed"
+    # Anthropic publishes the index two ways: clearsigned as InRelease, and as
+    # Release with a detached Release.gpg, both signed with the same key and
+    # holding the same text. Either one has broken on its own before: on
+    # 2026-12-04 InRelease was missing (404), and on 2026-12-18 InRelease had
+    # a BAD signature while Release + Release.gpg, with identical text,
+    # verified. So try InRelease, and if it is missing or fails the check,
+    # use Release + Release.gpg instead, which must pass the same check on its
+    # own. Whichever passes, $WORK/Release holds only bytes the signature
+    # covers.
+    local why=""
+    if ! curl -fsS --max-time 60 -o "$WORK/InRelease" "$APT_BASE/dists/stable/InRelease" 2>/dev/null; then
+        why="InRelease could not be fetched"
     else
-        how=Release.gpg
-        curl -fsS --max-time 60 -o "$WORK/Release" "$APT_BASE/dists/stable/Release" \
-            || die "could not fetch $APT_BASE/dists/stable/InRelease or $APT_BASE/dists/stable/Release"
-        curl -fsS --max-time 60 -o "$WORK/Release.gpg" "$APT_BASE/dists/stable/Release.gpg" \
-            || die "could not fetch $APT_BASE/dists/stable/Release.gpg"
+        # --decrypt on a clearsigned file writes out only the signed text.
+        # A non-zero exit (a bad signature, say) is judged by the status
+        # lines below, not here.
         status="$(gpg --homedir "$gnupg" --batch --status-fd 1 \
-                      --verify "$WORK/Release.gpg" "$WORK/Release" 2>/dev/null)" \
-            || die "Release.gpg signature check failed"
+                      --output "$WORK/Release" --decrypt "$WORK/InRelease" 2>/dev/null)" || true
+        case "$(sig_verdict "$status")" in
+            0) ;;
+            2) why="InRelease carries a bad, expired or revoked signature" ;;
+            *) why="InRelease is not signed by Anthropic's release key" ;;
+        esac
     fi
-    # gpg exits 0 for a mathematically valid signature even when the key has
-    # expired or been revoked, so read the status lines. Any bad, expired,
-    # revoked or unverifiable signature fails the check. One signature (one
-    # NEWSIG group) must be GOODSIG with a VALIDSIG whose last field, the
-    # signing primary key, is the pinned fingerprint.
-    local verdict=0
-    printf '%s\n' "$status" | awk -v f="$KEY_FPR" '
-        $2 == "NEWSIG" { g++ }
-        $2 ~ /^(BADSIG|ERRSIG|EXPSIG|EXPKEYSIG|REVKEYSIG)$/ { bad = 1 }
-        $2 == "GOODSIG" { good[g] = 1 }
-        $2 == "VALIDSIG" && $NF == f { pinned[g] = 1 }
-        END {
-            if (bad) exit 2
-            for (i in good) if (pinned[i]) exit 0
-            exit 1
-        }' || verdict=$?
-    case "$verdict" in
-        0) ;;
-        2) die "$how carries a bad, expired or revoked signature; refusing it" ;;
-        *) die "$how is not signed by Anthropic's release key $KEY_FPR" ;;
-    esac
+
+    if [ -n "$why" ]; then
+        [ "$why" = "InRelease could not be fetched" ] || warn "$why; checking Release + Release.gpg instead"
+        rm -f -- "$WORK/Release" "$WORK/Release.gpg"
+        curl -fsS --max-time 60 -o "$WORK/Release" "$APT_BASE/dists/stable/Release" \
+            || die "$why, and $APT_BASE/dists/stable/Release could not be fetched"
+        curl -fsS --max-time 60 -o "$WORK/Release.gpg" "$APT_BASE/dists/stable/Release.gpg" \
+            || die "$why, and $APT_BASE/dists/stable/Release.gpg could not be fetched"
+        status="$(gpg --homedir "$gnupg" --batch --status-fd 1 \
+                      --verify "$WORK/Release.gpg" "$WORK/Release" 2>/dev/null)" || true
+        case "$(sig_verdict "$status")" in
+            0) ;;
+            2) die "$why, and Release.gpg carries a bad, expired or revoked signature; refusing both" ;;
+            *) die "$why, and Release.gpg is not signed by Anthropic's release key $KEY_FPR; refusing both" ;;
+        esac
+    fi
 
     valid_until="$(sed -n 's/^Valid-Until: //p' "$WORK/Release")"
     [ -n "$valid_until" ] || die "the signed index carries no Valid-Until date"
